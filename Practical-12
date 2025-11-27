@@ -1,0 +1,183 @@
+const express = require('express');
+const cors = require('cors');
+const Joi = require('joi');
+const crypto = require('crypto');
+const app = express();
+const PORT = 3001;
+class HttpError extends Error {
+constructor(status, title, detail, instance) {
+super(title); // Error message is the title
+this.status = status;
+this.title = title;
+this.detail = detail;
+this.type = `/errors/${status}`;
+this.instance = instance; // Use the Request ID as the instance
+Error.captureStackTrace(this, this.constructor);
+}
+}
+PRACTICAL-12
+const asyncHandler = fn => (req, res, next) => {
+ Promise.resolve(fn(req, res, next)).catch(next);
+};
+const requestIdMiddleware = (req, res, next) => {
+ const requestId = crypto.randomUUID();
+ res.set('X-Request-Id', requestId);
+ res.locals.requestId = requestId; // Stored for use in timing/error handlers
+ next();
+};
+app.use(requestIdMiddleware);
+console.log('1. [Pipeline] Initialized X-Request-Id Middleware');
+const timingStartMiddleware = (req, res, next) => {
+ res.locals.startTime = process.hrtime.bigint();
+ next();
+};
+app.use(timingStartMiddleware);
+console.log('2. [Pipeline] Initialized Timing Start Middleware');
+const allowedOrigins = ['https://www.myfrontend.com', 'http://localhost:8080'];
+const corsOptions = {
+ origin: (origin, callback) => {
+ if (!origin) return callback(null, true);
+ if (allowedOrigins.indexOf(origin) === -1) {
+ const msg = `The CORS policy for this site does not allow access from the specified Origin: ${origin}`;
+ return callback(new HttpError(403, "CORS Forbidden", msg, res.locals.requestId), false);
+ }
+ return callback(null, true);
+ },
+methods: 'GET,HEAD,PUT,PATCH,POST,DELETE'
+,
+credentials: true,
+allowedHeaders: 'Content-Type,Authorization,X-Request-Id'
+,
+};
+app.use(cors(corsOptions));
+console.log('3. [Pipeline] Initialized CORS Whitelist Middleware');
+app.use(express.json({ limit: '1kb' }));
+console.log('4a. [Pipeline] Initialized Body Parser (Limit: 1kb)');
+const jsonParseErrorHandler = (err, req, res, next) => {
+if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+return next(new HttpError(
+400,
+"Invalid JSON Syntax"
+,
+"The request body contains invalid JSON formatting or exceeds the 1kb size limit."
+,
+res.locals.requestId
+));
+}
+next(err);
+};
+app.use(jsonParseErrorHandler);
+console.log('4b. [Pipeline] Initialized JSON Parse Safety Handler');
+const validationMiddleware = (schema) => (req, res, next) => {
+const validationSchema = Joi.object(schema);
+const validationTarget = {};
+if (schema.body) validationTarget.body = req.body;
+if (schema.query) validationTarget.query = req.query;
+if (schema.params) validationTarget.params = req.params;
+const { error } = validationSchema.validate(validationTarget, { abortEarly: false });
+if (error) {
+const details = error.details.map(d => ({
+field: d.path.join('.'),
+message: d.message.replace(/['"]/g, ''),
+}));
+return next(new HttpError(
+400,
+"Validation Failed",
+"One or more fields failed validation checks.",
+res.locals.requestId,
+details
+));
+}
+next();
+};
+console.log('5. [Pipeline] Validation Middleware Available');
+const testSchema = {
+body: {
+name: Joi.string().min(3).required(),
+value: Joi.number().min(10).required(),
+},
+};
+app.post('/api/test',
+validationMiddleware(testSchema),
+asyncHandler(async (req, res) => {
+await new Promise(resolve => setTimeout(resolve, 50));
+if (req.body.name === 'fail') {
+throw new HttpError(404, "Resource Not Found", "The requested resource could not be located.", res.locals.requestId);
+}
+res.status(200).json({
+message: 'Test successful',
+data: { name: req.body.name, value: req.body.value * 2 },
+requestId: res.locals.requestId
+});
+})
+);
+const timingEndMiddleware = (req, res, next) => {
+if (!res.headersSent) {
+return next();
+}
+const endTime = process.hrtime.bigint();
+const elapsedNs = endTime - res.locals.startTime;
+const elapsedMs = Number(elapsedNs) / 1000000;
+res.set('X-Response-Time-ms'
+, elapsedMs.toFixed(2));
+next();
+};
+app.use(timingEndMiddleware);
+console.log('6. [Pipeline] Initialized Timing End Middleware');
+const notFoundHandler = (req, res, next) => {
+next(new HttpError(404,
+"Not Found"
+, `The requested path ${req.originalUrl} was not
+found on this server.`, res.locals.requestId));
+};
+app.use(notFoundHandler);
+console.log('7. [Pipeline] Initialized 404 Handler');
+const centralizedErrorHandler = (err, req, res, next) => {
+if (res.headersSent) {
+console.error('ERROR OCCURRED AFTER HEADERS SENT:'
+, err);
+return next(err);
+}
+let error;
+ if (err instanceof HttpError) {
+ error = err;
+ } else {
+ console.error('UNCAUGHT SERVER ERROR:', err);
+ error = new HttpError(
+ 500,
+ "Internal Server Error",
+ "An unexpected error occurred. Please contact support with the X-Request-Id.",
+ res.locals.requestId
+ );
+ }
+ const problemDetails = {
+ type: error.type || `/errors/${error.status}`,
+ title: error.title || 'Error',
+ status: error.status || 500,
+ detail: error.detail || 'No further details available.',
+ instance: res.locals.requestId,
+ };
+ if (res.locals.startTime) {
+ const endTime = process.hrtime.bigint();
+ const elapsedNs = endTime - res.locals.startTime;
+ const elapsedMs = Number(elapsedNs) / 1000000;
+ res.set('X-Response-Time-ms', elapsedMs.toFixed(2));
+ }
+ res.status(problemDetails.status)
+ .set('Content-Type', 'application/problem+json')
+ .json(problemDetails);
+};
+app.use(centralizedErrorHandler);
+console.log('8. [Pipeline] Initialized Centralized Error Handler (RFC-7807)');
+app.listen(PORT, () => {
+ console.log(`\nServer is running on http://localhost:${PORT}`);
+ console.log('API is ready. Test with POST /api/test');
+ console.log('----------------------------------------------------');
+ console.log('Test Cases:');
+ console.log('1. Success: POST /api/test with {"name":"valid","value":100}');
+ console.log('2. Validation Fail: POST /api/test with {"name":"sh","value":5} (Joi 400)');
+ console.log('3. Logic Fail: POST /api/test with {"name":"fail","value":100} (HttpError 404)');
+ console.log('4. Body Fail: POST /api/test with invalid JSON (JSON Parse 400)');
+ console.log('5. Not Found: GET /missing (404 Handler)');
+ console.log('----------------------------------------------------');
+});
